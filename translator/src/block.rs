@@ -108,6 +108,7 @@ pub struct ProcessingEVMBlock {
     pub receipt_recoveries: Vec<ReceiptRecoveryEvidence>,
     pub new_gas_prices: Vec<(u64, U256)>,
     pub new_revisions: Vec<(u64, u64)>,
+    pub native_withdrawals: Vec<u64>,
     pub new_wallets: Vec<WalletEvents>,
     pub lib_num: u32,
     pub lib_hash: Checksum256,
@@ -273,6 +274,7 @@ impl ProcessingEVMBlock {
 
             new_gas_prices: vec![],
             new_revisions: vec![],
+            native_withdrawals: vec![],
             new_wallets: vec![],
             events_prepared: false,
         }
@@ -476,6 +478,7 @@ impl ProcessingEVMBlock {
                 native_to_evm_cache,
             )
             .await?;
+            self.native_withdrawals.push(self.transactions.len() as u64);
             self.add_transaction(transaction)?;
         } else if action_account == EOSIO_TOKEN
             && action_name == TRANSFER

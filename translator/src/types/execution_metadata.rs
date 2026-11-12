@@ -5,7 +5,7 @@ use reth_telos_rpc_engine_api::structs::{TelosAccountStateTableRow, TelosAccount
 use serde::{Deserialize, Serialize};
 
 /// Version of the payload-bound Telos execution metadata protocol.
-pub const TELOS_EXECUTION_METADATA_VERSION: u8 = 3;
+pub const TELOS_EXECUTION_METADATA_VERSION: u8 = 4;
 
 /// Native execution values effective at a transaction boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ pub struct TelosExecutionChange<T> {
 /// Self-contained execution context bound to one exact execution payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TelosExecutionMetadataV3 {
+pub struct TelosExecutionMetadataV4 {
     pub version: u8,
     pub block_hash: B256,
     pub parent_hash: B256,
@@ -50,11 +50,12 @@ pub struct TelosExecutionMetadataV3 {
     pub execution_base_fee: U256,
     pub starting_gas_price: U256,
     pub starting_revision: u64,
+    pub native_withdrawals: Option<Vec<u64>>,
     pub gas_price_changes: Vec<TelosExecutionChange<U256>>,
     pub revision_changes: Vec<TelosExecutionChange<u64>>,
 }
 
-impl TelosExecutionMetadataV3 {
+impl TelosExecutionMetadataV4 {
     pub fn new(
         block_hash: B256,
         parent_hash: B256,
@@ -77,6 +78,7 @@ impl TelosExecutionMetadataV3 {
             execution_base_fee,
             starting_gas_price: starting_context.gas_price,
             starting_revision: starting_context.revision,
+            native_withdrawals: Some(Vec::new()),
             gas_price_changes: gas_price_changes
                 .into_iter()
                 .map(|(boundary, value)| TelosExecutionChange { boundary, value })
@@ -86,6 +88,25 @@ impl TelosExecutionMetadataV3 {
                 .map(|(boundary, value)| TelosExecutionChange { boundary, value })
                 .collect(),
         })
+    }
+
+    /// Marks only transactions produced from native `eosio.evm::withdraw` actions.
+    pub fn with_native_withdrawals(mut self, indexes: Vec<u64>) -> Result<Self> {
+        let mut previous = None;
+        for &index in &indexes {
+            if index >= self.transaction_count {
+                bail!(
+                    "native withdrawal index {index} is outside transaction count {}",
+                    self.transaction_count
+                );
+            }
+            if previous.is_some_and(|previous| index <= previous) {
+                bail!("native withdrawal indexes must be strictly increasing");
+            }
+            previous = Some(index);
+        }
+        self.native_withdrawals = Some(indexes);
+        Ok(self)
     }
 
     /// Returns the post-block context inherited by a direct child payload.
@@ -143,7 +164,7 @@ pub struct TelosEngineAPIExtraFields {
     pub statediffs_accountstate: Option<Vec<TelosAccountStateTableRow>>,
     pub revision_changes: Option<(u64, u64)>,
     pub gasprice_changes: Option<(u64, U256)>,
-    pub execution: Option<TelosExecutionMetadataV3>,
+    pub execution: Option<TelosExecutionMetadataV4>,
     pub new_addresses_using_create: Option<Vec<(u64, U256)>>,
     pub new_addresses_using_openwallet: Option<Vec<(u64, U256)>>,
     pub receipts: Option<Vec<Receipt>>,
@@ -163,7 +184,7 @@ mod tests {
 
     #[test]
     fn boundary_zero_applies_to_transaction_zero_and_child() {
-        let metadata = TelosExecutionMetadataV3::new(
+        let metadata = TelosExecutionMetadataV4::new(
             B256::repeat_byte(1),
             B256::repeat_byte(2),
             2,
@@ -182,7 +203,7 @@ mod tests {
 
     #[test]
     fn boundary_n_is_valid_and_becomes_child_context() {
-        let metadata = TelosExecutionMetadataV3::new(
+        let metadata = TelosExecutionMetadataV4::new(
             B256::repeat_byte(1),
             B256::repeat_byte(2),
             2,
@@ -200,7 +221,7 @@ mod tests {
 
     #[test]
     fn multiple_changes_are_preserved_in_strict_order() {
-        let metadata = TelosExecutionMetadataV3::new(
+        let metadata = TelosExecutionMetadataV4::new(
             B256::repeat_byte(1),
             B256::repeat_byte(2),
             3,
@@ -222,7 +243,7 @@ mod tests {
 
     #[test]
     fn child_context_is_the_next_block_starting_context() {
-        let parent = TelosExecutionMetadataV3::new(
+        let parent = TelosExecutionMetadataV4::new(
             B256::repeat_byte(1),
             B256::repeat_byte(2),
             1,
@@ -232,7 +253,7 @@ mod tests {
             vec![(1, 4)],
         )
         .unwrap();
-        let child = TelosExecutionMetadataV3::new(
+        let child = TelosExecutionMetadataV4::new(
             B256::repeat_byte(3),
             parent.block_hash,
             0,
@@ -249,7 +270,7 @@ mod tests {
 
     #[test]
     fn duplicate_or_decreasing_boundaries_are_rejected() {
-        let duplicate = TelosExecutionMetadataV3::new(
+        let duplicate = TelosExecutionMetadataV4::new(
             B256::ZERO,
             B256::ZERO,
             2,
@@ -260,7 +281,7 @@ mod tests {
         );
         assert!(duplicate.is_err());
 
-        let decreasing = TelosExecutionMetadataV3::new(
+        let decreasing = TelosExecutionMetadataV4::new(
             B256::ZERO,
             B256::ZERO,
             2,
@@ -278,7 +299,7 @@ mod tests {
         // doresources. The config change is therefore effective only at the post-block boundary.
         let starting_gas_price = U256::from_str("0x4c5b4d44112").unwrap();
         let child_gas_price = U256::from_str("0x4c5cea1a119").unwrap();
-        let metadata = TelosExecutionMetadataV3::new(
+        let metadata = TelosExecutionMetadataV4::new(
             B256::from_str("0x9af24c613ebf3ba3cbd8a29d9b4c24a0cf5589544a162dfe66c98f25a1ce55c0")
                 .unwrap(),
             B256::from_str("0x5c9fbb28e4c091a315f59e98063a2a25f8f9ef5413796215cdd4f9744994e292")
@@ -305,5 +326,32 @@ mod tests {
         assert_eq!(metadata.context_at_boundary(2).gas_price, child_gas_price);
         assert_eq!(metadata.execution_base_fee, U256::from(7));
         assert_eq!(metadata.child_context().revision, 1);
+    }
+
+    #[test]
+    fn withdrawal_markers_are_explicit_payload_metadata() {
+        let make = || {
+            TelosExecutionMetadataV4::new(
+                B256::repeat_byte(1),
+                B256::ZERO,
+                3,
+                U256::from(7),
+                context(7, 1),
+                vec![],
+                vec![],
+            )
+            .unwrap()
+        };
+        let raw_only = make();
+        assert_eq!(raw_only.native_withdrawals, Some(vec![]));
+        let marked = make().with_native_withdrawals(vec![1]).unwrap();
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(json["version"], 4);
+        assert_eq!(json["native_withdrawals"], serde_json::json!([1]));
+        assert_eq!(marked.block_hash, B256::repeat_byte(1));
+        assert_eq!(marked.parent_hash, B256::ZERO);
+        for invalid in [vec![3], vec![1, 1], vec![2, 1]] {
+            assert!(make().with_native_withdrawals(invalid).is_err());
+        }
     }
 }

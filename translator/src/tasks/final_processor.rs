@@ -3,7 +3,7 @@ use crate::canonical_receipts::CanonicalReceiptNormalizer;
 use crate::types::env::TESTNET_DEPLOY_STATE;
 use crate::types::execution_metadata::{
     ExecutionBranchEntry, TelosEngineAPIExtraFields, TelosExecutionContext,
-    TelosExecutionMetadataV3,
+    TelosExecutionMetadataV4,
 };
 use crate::types::translator_types::{generate_extra_fields_from_json, ChainId};
 use crate::{
@@ -408,7 +408,7 @@ pub async fn final_processor(
             block.new_gas_prices.push((0, state_dump_gas_price));
         };
 
-        let execution = TelosExecutionMetadataV3::new(
+        let execution = TelosExecutionMetadataV4::new(
             completed_block.block_hash,
             completed_block.header.parent_hash,
             completed_block.execution_payload.transactions.len(),
@@ -416,7 +416,8 @@ pub async fn final_processor(
             block_starting_context,
             block.new_gas_prices,
             block.new_revisions,
-        )?;
+        )?
+        .with_native_withdrawals(block.native_withdrawals)?;
         let child_context = execution.child_context();
         completed_block.extra_fields.execution = Some(execution);
 
