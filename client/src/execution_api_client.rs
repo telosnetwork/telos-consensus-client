@@ -99,6 +99,7 @@ pub enum ExecutionApiMethod {
     BlockByNumber,
     ChainId,
     NewPayloadV1,
+    TelosNewPayloadsV1,
     ForkChoiceUpdatedV1,
     ExchangeCapabilities,
 }
@@ -109,6 +110,9 @@ impl Display for ExecutionApiMethod {
             ExecutionApiMethod::BlockByNumber => write!(f, "eth_getBlockByNumber"),
             ExecutionApiMethod::ChainId => write!(f, "eth_chainId"),
             ExecutionApiMethod::NewPayloadV1 => write!(f, "engine_newPayloadV1"),
+            ExecutionApiMethod::TelosNewPayloadsV1 => {
+                write!(f, "engine_telosNewPayloadsV1")
+            }
             ExecutionApiMethod::ForkChoiceUpdatedV1 => write!(f, "engine_forkchoiceUpdatedV1"),
             ExecutionApiMethod::ExchangeCapabilities => {
                 write!(f, "engine_exchangeCapabilities")
@@ -135,6 +139,11 @@ pub struct ExecutionApiClient {
 const MAX_JWT_FILE_BYTES: usize = 256;
 const REQUIRED_ENGINE_CAPABILITIES: [&str; 2] =
     ["engine_newPayloadV1", "engine_forkchoiceUpdatedV1"];
+const OFFERED_ENGINE_CAPABILITIES: [&str; 3] = [
+    "engine_newPayloadV1",
+    "engine_forkchoiceUpdatedV1",
+    "engine_telosNewPayloadsV1",
+];
 
 fn read_jwt_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, ExecutionApiError> {
     let mut options = OpenOptions::new();
@@ -342,7 +351,7 @@ impl ExecutionApiClient {
         let response = self
             .rpc(RpcRequest {
                 method: ExecutionApiMethod::ExchangeCapabilities,
-                params: json!([REQUIRED_ENGINE_CAPABILITIES]),
+                params: json!([OFFERED_ENGINE_CAPABILITIES]),
             })
             .await?;
         let capabilities: Vec<String> = serde_json::from_value(response.result)

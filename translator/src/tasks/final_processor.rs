@@ -1,4 +1,5 @@
 use crate::block::{DecodedRow, TelosEVMBlock, WalletEvents};
+use crate::canonical_receipts::CanonicalReceiptNormalizer;
 use crate::types::env::TESTNET_DEPLOY_STATE;
 use crate::types::execution_metadata::{
     ExecutionBranchEntry, TelosEngineAPIExtraFields, TelosExecutionContext,
@@ -156,6 +157,7 @@ pub async fn final_processor(
     mut rx: mpsc::Receiver<ProcessingEVMBlock>,
     tx: Option<mpsc::Sender<TelosEVMBlock>>,
     shutdown_tx: mpsc::Sender<()>,
+    canonical_receipt_normalizer: Option<CanonicalReceiptNormalizer>,
 ) -> Result<()> {
     let mut last_log = Instant::now();
     let mut unlogged_blocks = 0;
@@ -211,9 +213,43 @@ pub async fn final_processor(
         let parent_hash = parent.evm_hash;
         let block_starting_context = parent.child_context;
 
-        let (header, exec_payload) = block
-            .generate_evm_data(parent_hash, block_delta, &native_to_evm_cache)
-            .await?;
+        block
+            .prepare_evm_events(
+                &native_to_evm_cache,
+                canonical_receipt_normalizer.as_ref(),
+                block_delta,
+            )
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "failed to prepare EVM events for native block {}",
+                    block.block_num
+                )
+            })?;
+        let canonicalized = match canonical_receipt_normalizer.as_ref() {
+            Some(normalizer) => normalizer
+                .normalize(&mut block, parent_hash, block_delta)
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "canonical receipt normalization failed for native block {}",
+                        block.block_num
+                    )
+                })?,
+            None => None,
+        };
+
+        let (header, exec_payload) = block.build_evm_data(parent_hash, block_delta)?;
+        if let Some(canonicalized) = canonicalized.as_ref() {
+            canonicalized
+                .validate_generated(&header, &exec_payload)
+                .wrap_err_with(|| {
+                    format!(
+                        "canonical receipt header validation failed for native block {}",
+                        block.block_num
+                    )
+                })?;
+        }
 
         let block_hash = exec_payload.block_hash;
 
@@ -287,6 +323,7 @@ pub async fn final_processor(
                 new_addresses_using_openwallet: Some(vec![]),
                 receipts,
             },
+            receipt_normalization: canonicalized.and_then(|block| block.evidence),
         };
 
         if evm_block_num > config.evm_deploy_block.unwrap_or_default() {

@@ -1,3 +1,6 @@
+use crate::canonical_receipts::{
+    CanonicalReceiptNormalizer, ReceiptNormalizationEvidence, ReceiptRecoveryEvidence,
+};
 use crate::transaction::TelosEVMTransaction;
 use crate::types::env::{ANTELOPE_EPOCH_MS, ANTELOPE_INTERVAL_MS, DEFAULT_GAS_LIMIT};
 use crate::types::evm_types::{
@@ -24,7 +27,7 @@ use reth_primitives::ReceiptWithBloom;
 use reth_trie_common::root::ordered_trie_root_with_encoder;
 use std::any::type_name;
 use std::cmp::{max, Ordering};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use tracing::debug;
 
@@ -68,8 +71,8 @@ impl BasicTrace for ActionTrace {
 
     fn console(&self) -> String {
         match self {
-            ActionTrace::V0(a) => String::from_utf8(a.console.clone()).unwrap_or_default(),
-            ActionTrace::V1(a) => String::from_utf8(a.console.clone()).unwrap_or_default(),
+            ActionTrace::V0(a) => String::from_utf8_lossy(&a.console).into_owned(),
+            ActionTrace::V1(a) => String::from_utf8_lossy(&a.console).into_owned(),
         }
     }
 
@@ -102,12 +105,14 @@ pub struct ProcessingEVMBlock {
     dyn_gas_limit: Option<u128>,
     pub decoded_rows: Vec<DecodedRow>,
     pub transactions: Vec<(TelosEVMTransaction, ReceiptWithBloom)>,
+    pub receipt_recoveries: Vec<ReceiptRecoveryEvidence>,
     pub new_gas_prices: Vec<(u64, U256)>,
     pub new_revisions: Vec<(u64, u64)>,
     pub new_wallets: Vec<WalletEvents>,
     pub lib_num: u32,
     pub lib_hash: Checksum256,
     pub skip_events: bool,
+    events_prepared: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +128,7 @@ pub struct TelosEVMBlock {
     pub transactions: Vec<(TelosEVMTransaction, ReceiptWithBloom)>,
     pub execution_payload: ExecutionPayloadV1,
     pub extra_fields: TelosEngineAPIExtraFields,
+    pub receipt_normalization: Option<ReceiptNormalizationEvidence>,
 }
 
 impl TelosEVMBlock {
@@ -201,6 +207,40 @@ pub struct ProcessingEVMBlockArgs {
 }
 
 impl ProcessingEVMBlock {
+    pub(crate) fn replace_cumulative_receipt_gas(
+        &mut self,
+        cumulative_gas_used: &[u64],
+    ) -> eyre::Result<()> {
+        if cumulative_gas_used.len() != self.transactions.len() {
+            return Err(eyre!(
+                "canonical receipt count {} does not match translated transaction count {} in native block {}",
+                cumulative_gas_used.len(),
+                self.transactions.len(),
+                self.block_num
+            ));
+        }
+
+        let mut previous = 0;
+        for (index, canonical) in cumulative_gas_used.iter().copied().enumerate() {
+            if canonical < previous {
+                return Err(eyre!(
+                    "canonical cumulative gas decreased at transaction {index} in native block {}",
+                    self.block_num
+                ));
+            }
+            previous = canonical;
+        }
+        for ((_, receipt), canonical) in self
+            .transactions
+            .iter_mut()
+            .zip(cumulative_gas_used.iter().copied())
+        {
+            receipt.receipt.cumulative_gas_used = canonical;
+        }
+        self.cumulative_gas_used = previous;
+        Ok(())
+    }
+
     pub fn new(args: ProcessingEVMBlockArgs) -> Self {
         let ProcessingEVMBlockArgs {
             chain_id,
@@ -229,10 +269,12 @@ impl ProcessingEVMBlock {
             dyn_gas_limit: None,
             decoded_rows: vec![],
             transactions: vec![],
+            receipt_recoveries: vec![],
 
             new_gas_prices: vec![],
             new_revisions: vec![],
             new_wallets: vec![],
+            events_prepared: false,
         }
     }
 
@@ -329,6 +371,8 @@ impl ProcessingEVMBlock {
         &mut self,
         action: Box<dyn BasicTrace + Send>,
         native_to_evm_cache: &NameToAddressCache,
+        canonical_receipt_normalizer: Option<&CanonicalReceiptNormalizer>,
+        evm_block_number: u32,
     ) -> eyre::Result<()> {
         let action_name = action.action_name();
         let action_account = action.action_account();
@@ -354,29 +398,65 @@ impl ProcessingEVMBlock {
                     self.block_num
                 )
             })?;
+            let transaction_index = self.transactions.len();
             let console = action.console();
-            let printed_receipt = PrintedReceipt::from_console(&console)
-                .wrap_err_with(|| {
-                    format!(
-                        "malformed printed receipt in native block {}",
-                        self.block_num
-                    )
-                })?
-                .ok_or_else(|| {
-                    eyre::eyre!(
-                        "No printed receipt found for raw action in block: {}",
-                        self.block_num
-                    )
-                })?;
+            let printed_receipt = PrintedReceipt::from_console(&console).wrap_err_with(|| {
+                format!(
+                    "malformed printed receipt in native block {}",
+                    self.block_num
+                )
+            })?;
 
-            let transaction = TelosEVMTransaction::from_raw_action(
-                self.chain_id,
-                self.transactions.len(),
-                self.block_hash,
-                raw,
-                printed_receipt,
-            )
-            .await?;
+            let transaction = match printed_receipt {
+                Some(printed_receipt) => {
+                    TelosEVMTransaction::from_raw_action(
+                        self.chain_id,
+                        transaction_index,
+                        self.block_hash,
+                        raw,
+                        printed_receipt,
+                    )
+                    .await?
+                }
+                None => {
+                    let normalizer = canonical_receipt_normalizer.ok_or_else(|| {
+                        eyre!(
+                            "raw action in native block {} has no printed receipt and no canonical recovery source",
+                            self.block_num
+                        )
+                    })?;
+                    let mut transaction = TelosEVMTransaction::from_raw_action(
+                        self.chain_id,
+                        transaction_index,
+                        self.block_hash,
+                        raw,
+                        PrintedReceipt::default(),
+                    )
+                    .await
+                    .wrap_err_with(|| {
+                        format!(
+                            "failed to derive transaction hash for missing receipt in native block {}",
+                            self.block_num
+                        )
+                    })?;
+                    let (recovered, evidence) = normalizer
+                        .recover_missing_printed_receipt(
+                            evm_block_number,
+                            *transaction.hash(),
+                            transaction_index,
+                        )
+                        .await
+                        .wrap_err_with(|| {
+                            format!(
+                                "canonical receipt recovery failed for native block {}",
+                                self.block_num
+                            )
+                        })?;
+                    transaction.receipt = recovered;
+                    self.receipt_recoveries.push(evidence);
+                    transaction
+                }
+            };
 
             self.add_transaction(transaction)?;
             return Ok(());
@@ -474,32 +554,38 @@ impl ProcessingEVMBlock {
         Ok(())
     }
 
-    pub async fn generate_evm_data(
+    pub async fn prepare_evm_events(
         &mut self,
-        parent_hash: FixedBytes<32>,
-        block_delta: u32,
         native_to_evm_cache: &NameToAddressCache,
-    ) -> eyre::Result<(Header, ExecutionPayloadV1)> {
-        let signed_block = self.signed_block.clone().ok_or_else(|| {
-            eyre!(
-                "Cannot generate EVM block {} without signed block data",
+        canonical_receipt_normalizer: Option<&CanonicalReceiptNormalizer>,
+        block_delta: u32,
+    ) -> eyre::Result<()> {
+        if self.events_prepared {
+            return Err(eyre!(
+                "EVM events for native block {} were already prepared",
                 self.block_num
-            )
-        })?;
+            ));
+        }
         let traces = self.block_traces.clone().ok_or_else(|| {
             eyre!(
-                "Cannot generate EVM block {} without trace data",
+                "Cannot prepare EVM block {} without trace data",
                 self.block_num
             )
         })?;
         let row_deltas = self.contract_rows.clone().ok_or_else(|| {
             eyre!(
-                "Cannot generate EVM block {} without delta data",
+                "Cannot prepare EVM block {} without delta data",
+                self.block_num
+            )
+        })?;
+        let evm_block_number = self.block_num.checked_sub(block_delta).ok_or_else(|| {
+            eyre!(
+                "Native block {} is before EVM block delta {block_delta}",
                 self.block_num
             )
         })?;
 
-        let mut deduped_accstate_deltas = HashMap::new();
+        let mut accstate_deltas = Vec::new();
 
         if !self.skip_events {
             for delta in row_deltas {
@@ -550,46 +636,38 @@ impl ProcessingEVMBlock {
                                         )
                                     })?;
                                 let complex_key = (r.scope.n, decoded_row.key.data);
-                                match deduped_accstate_deltas.get(&complex_key) {
-                                    Some(DecodedRow::AccountState(_, prev_row, _)) => {
-                                        if prev_row.index < decoded_row.index {
-                                            deduped_accstate_deltas.insert(
-                                                complex_key,
-                                                DecodedRow::AccountState(
-                                                    removed,
-                                                    decoded_row,
-                                                    r.scope,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    Some(_) => {
-                                        return Err(eyre!(
-                                            "account-state delta map contains an invalid row kind in native block {}",
-                                            self.block_num
-                                        ));
-                                    }
-                                    None => {
-                                        deduped_accstate_deltas.insert(
-                                            complex_key,
-                                            DecodedRow::AccountState(removed, decoded_row, r.scope),
-                                        );
-                                    }
-                                }
+                                accstate_deltas.push((
+                                    complex_key,
+                                    DecodedRow::AccountState(removed, decoded_row, r.scope),
+                                ));
                             }
                         }
                     }
                 }
             }
 
-            for row in deduped_accstate_deltas.values() {
-                self.decoded_rows.push(row.clone());
+            // SHiP preserves contract-row delta order. The row index is a table primary key and
+            // can decrease when a slot is removed and recreated in the same block, so retain the
+            // last logical-key delta and emit final occurrences in their original stream order.
+            let mut seen_accstate_keys = HashSet::new();
+            let mut deduped_accstate_deltas = Vec::with_capacity(accstate_deltas.len());
+            for (complex_key, row) in accstate_deltas.into_iter().rev() {
+                if seen_accstate_keys.insert(complex_key) {
+                    deduped_accstate_deltas.push(row);
+                }
             }
+            self.decoded_rows
+                .extend(deduped_accstate_deltas.into_iter().rev());
 
             for TransactionTrace::V0(t) in traces {
                 for action in t.action_traces {
                     if let Err(e) = self
-                        .handle_action(Box::new(action), native_to_evm_cache)
+                        .handle_action(
+                            Box::new(action),
+                            native_to_evm_cache,
+                            canonical_receipt_normalizer,
+                            evm_block_number,
+                        )
                         .await
                     {
                         return Err(eyre!("Error handling the action. {}", e));
@@ -602,6 +680,28 @@ impl ProcessingEVMBlock {
                 self.new_revisions.push((0, 0));
             }
         }
+
+        self.events_prepared = true;
+        Ok(())
+    }
+
+    pub fn build_evm_data(
+        &self,
+        parent_hash: FixedBytes<32>,
+        block_delta: u32,
+    ) -> eyre::Result<(Header, ExecutionPayloadV1)> {
+        if !self.events_prepared {
+            return Err(eyre!(
+                "Cannot generate EVM block {} before its events are prepared",
+                self.block_num
+            ));
+        }
+        let signed_block = self.signed_block.clone().ok_or_else(|| {
+            eyre!(
+                "Cannot generate EVM block {} without signed block data",
+                self.block_num
+            )
+        })?;
 
         let trie_transactions = self
             .transactions
@@ -700,6 +800,17 @@ impl ProcessingEVMBlock {
 
         Ok((header, exec_payload))
     }
+
+    pub async fn generate_evm_data(
+        &mut self,
+        parent_hash: FixedBytes<32>,
+        block_delta: u32,
+        native_to_evm_cache: &NameToAddressCache,
+    ) -> eyre::Result<(Header, ExecutionPayloadV1)> {
+        self.prepare_evm_events(native_to_evm_cache, None, block_delta)
+            .await?;
+        self.build_evm_data(parent_hash, block_delta)
+    }
 }
 
 impl Ord for ProcessingEVMBlock {
@@ -725,7 +836,12 @@ impl Eq for ProcessingEVMBlock {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transaction::make_unique_vrs;
+    use crate::types::ship_types::ContractRowV0;
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_primitives::{Address, TxKind, U256};
     use antelope::api::client::APIClient;
+    use antelope::chain::Encoder;
 
     struct InitTrace;
 
@@ -764,6 +880,61 @@ mod tests {
         })
     }
 
+    fn transaction_with_gas(
+        transaction_index: usize,
+        transaction_gas: u64,
+        previous_cumulative: u64,
+    ) -> (TelosEVMTransaction, ReceiptWithBloom) {
+        let transaction = TxLegacy {
+            chain_id: Some(40),
+            nonce: transaction_index as u64,
+            gas_price: 0,
+            gas_limit: 200_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Default::default(),
+        };
+        let signature =
+            make_unique_vrs(Checksum256::default(), Address::ZERO, transaction_index).unwrap();
+        let transaction = TelosEVMTransaction {
+            envelope: TxEnvelope::Legacy(transaction.into_signed(signature)),
+            receipt: PrintedReceipt {
+                status: 1,
+                gasused: format!("{transaction_gas:x}"),
+                ..Default::default()
+            },
+        };
+        let receipt = transaction.receipt(previous_cumulative).unwrap();
+        (transaction, receipt)
+    }
+
+    fn account_state_contract_row(index: u64, key: u8, value: u8) -> ContractRow {
+        ContractRow::V0(ContractRowV0 {
+            code: Name::new_from_str("eosio.evm"),
+            scope: Name::new_from_str("state.scope"),
+            table: Name::new_from_str("accountstate"),
+            primary_key: index,
+            payer: Name::default(),
+            value: Encoder::pack(&AccountStateRow {
+                index,
+                key: Checksum256::from_bytes(&[key; 32]).unwrap(),
+                value: Checksum256::from_bytes(&[value; 32]).unwrap(),
+            }),
+        })
+    }
+
+    async fn prepare_account_state_deltas(deltas: Vec<(bool, ContractRow)>) -> Vec<DecodedRow> {
+        let mut block = empty_block();
+        block.block_traces = Some(vec![]);
+        block.contract_rows = Some(deltas);
+        let cache = NameToAddressCache::new(APIClient::default());
+        block
+            .prepare_evm_events(&cache, None, ChainId(40).block_delta())
+            .await
+            .unwrap();
+        block.decoded_rows
+    }
+
     #[test]
     fn malformed_antelope_binary_is_a_decode_error() {
         assert!(decode::<RawAction>(&[]).is_err());
@@ -774,9 +945,115 @@ mod tests {
         let mut block = empty_block();
         let cache = NameToAddressCache::new(APIClient::default());
         let error = block
-            .handle_action(Box::new(InitTrace), &cache)
+            .handle_action(Box::new(InitTrace), &cache, None, 64)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no EVM config table delta"));
+    }
+
+    #[tokio::test]
+    async fn account_state_dedup_uses_last_delta_when_index_is_reused() {
+        let rows = prepare_account_state_deltas(vec![
+            (false, account_state_contract_row(178, 15, 22)),
+            (true, account_state_contract_row(178, 15, 19)),
+        ])
+        .await;
+
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            DecodedRow::AccountState(removed, row, _) => {
+                assert!(!removed);
+                assert_eq!(row.index, 178);
+                assert_eq!(row.value.data, [19; 32]);
+            }
+            _ => panic!("expected one account-state row"),
+        }
+    }
+
+    #[tokio::test]
+    async fn account_state_dedup_uses_last_delta_when_index_decreases() {
+        let rows = prepare_account_state_deltas(vec![
+            (false, account_state_contract_row(182, 15, 8)),
+            (true, account_state_contract_row(180, 15, 5)),
+        ])
+        .await;
+
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            DecodedRow::AccountState(removed, row, _) => {
+                assert!(!removed);
+                assert_eq!(row.index, 180);
+                assert_eq!(row.value.data, [5; 32]);
+            }
+            _ => panic!("expected one account-state row"),
+        }
+    }
+
+    #[tokio::test]
+    async fn account_state_dedup_uses_last_removal_when_index_increases() {
+        let rows = prepare_account_state_deltas(vec![
+            (true, account_state_contract_row(180, 15, 5)),
+            (false, account_state_contract_row(182, 15, 8)),
+        ])
+        .await;
+
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            DecodedRow::AccountState(removed, row, _) => {
+                assert!(*removed);
+                assert_eq!(row.index, 182);
+                assert_eq!(row.value.data, [8; 32]);
+            }
+            _ => panic!("expected one account-state row"),
+        }
+    }
+
+    #[tokio::test]
+    async fn account_state_dedup_preserves_final_ship_delta_order() {
+        let rows = prepare_account_state_deltas(vec![
+            (true, account_state_contract_row(10, 1, 11)),
+            (true, account_state_contract_row(20, 2, 22)),
+            (true, account_state_contract_row(9, 1, 33)),
+        ])
+        .await;
+
+        assert_eq!(rows.len(), 2);
+        match (&rows[0], &rows[1]) {
+            (DecodedRow::AccountState(_, first, _), DecodedRow::AccountState(_, second, _)) => {
+                assert_eq!(first.key.data, [2; 32]);
+                assert_eq!(first.value.data, [22; 32]);
+                assert_eq!(second.key.data, [1; 32]);
+                assert_eq!(second.value.data, [33; 32]);
+            }
+            _ => panic!("expected two account-state rows"),
+        }
+    }
+
+    #[test]
+    fn canonical_receipt_gas_replaces_the_legacy_refund_representation() {
+        let mut block = empty_block();
+        block.transactions.push(transaction_with_gas(0, 108_744, 0));
+        block.cumulative_gas_used = 108_744;
+
+        block.replace_cumulative_receipt_gas(&[93_744]).unwrap();
+
+        assert_eq!(block.cumulative_gas_used, 93_744);
+        assert_eq!(block.transactions[0].1.receipt.cumulative_gas_used, 93_744);
+    }
+
+    #[test]
+    fn canonical_receipt_gas_requires_exact_count_and_monotonic_values() {
+        let mut block = empty_block();
+        block.transactions.push(transaction_with_gas(0, 21_000, 0));
+        block
+            .transactions
+            .push(transaction_with_gas(1, 21_000, 21_000));
+        block.cumulative_gas_used = 42_000;
+
+        assert!(block.replace_cumulative_receipt_gas(&[21_000]).is_err());
+        assert!(block
+            .replace_cumulative_receipt_gas(&[21_000, 20_999])
+            .is_err());
+        assert_eq!(block.cumulative_gas_used, 42_000);
     }
 }

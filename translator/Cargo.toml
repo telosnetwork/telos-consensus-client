@@ -32,6 +32,7 @@ moka = { version = "0.12.7", features = ["sync"] }
 tokio-tungstenite = "0.23.0"
 futures-util = "0.3.30"
 url = { workspace = true }
+reqwest = { version = "0.12.5", features = ["json"] }
 rlp = "0.5.2"
 lazy_static = "1.5.0"
 
@@ -44,7 +45,6 @@ testcontainers = { workspace = true }
 async-trait = "0.1.80"
 chrono = "0.4.38"
 num-traits = "0.2.19"
-reqwest = { version = "0.12.5", features = ["json"] }
 thiserror = "1.0.63"
 
 [features]

@@ -50,6 +50,21 @@ pub struct AppConfig {
     /// Timeout for native HTTP requests and the SHIP websocket handshake, in milliseconds.
     pub native_request_timeout_ms: Option<u64>,
 
+    /// Migration-only Reth v1 JSON-RPC source for canonical historical receipt gas accounting.
+    pub canonical_receipts_endpoint: Option<String>,
+
+    /// Exact client version required from the migration-only receipt source.
+    pub canonical_receipts_reference_client_version: Option<String>,
+
+    /// Timeout for each canonical receipt request, in milliseconds.
+    pub canonical_receipts_timeout_ms: Option<u64>,
+
+    /// Maximum accepted canonical receipt response size in bytes.
+    pub canonical_receipts_max_response_bytes: Option<usize>,
+
+    /// Durable directory for accepted receipt-normalization evidence records.
+    pub canonical_receipts_evidence_dir: Option<String>,
+
     /// TCP connection timeout for the execution endpoint, in milliseconds.
     pub execution_connect_timeout_ms: Option<u64>,
 
@@ -58,6 +73,9 @@ pub struct AppConfig {
 
     /// Maximum accepted Engine API response size in bytes.
     pub execution_max_response_bytes: Option<usize>,
+
+    /// Submit each finalized catch-up segment through the authenticated Telos batch method.
+    pub execution_payload_batching: Option<bool>,
 
     /// Nodeos ship ws endpoint
     pub ship_endpoint: String,
@@ -136,6 +154,12 @@ impl From<&AppConfig> for TranslatorConfig {
             execution_anchor_native_block_number: config.execution_anchor_native_block_number,
             execution_anchor_native_block_hash: config.execution_anchor_native_block_hash.clone(),
             native_request_timeout_ms: config.native_request_timeout_ms,
+            canonical_receipts_endpoint: config.canonical_receipts_endpoint.clone(),
+            canonical_receipts_reference_client_version: config
+                .canonical_receipts_reference_client_version
+                .clone(),
+            canonical_receipts_timeout_ms: config.canonical_receipts_timeout_ms,
+            canonical_receipts_max_response_bytes: config.canonical_receipts_max_response_bytes,
             evm_start_block: config.evm_start_block,
             evm_stop_block: config.evm_stop_block,
             prev_hash: config.prev_hash.clone(),

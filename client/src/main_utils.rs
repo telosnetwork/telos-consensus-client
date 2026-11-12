@@ -134,7 +134,7 @@ pub async fn run_client(args: CliArgs, config: AppConfig) -> Result<Shutdown, Er
         .await
         .map_err(From::from)
         .and_then(|inner| inner)
-        .map_err(|error| Error::TranslatorError(error.to_string()))
+        .map_err(translator_run_error)
         .err();
 
     if let Some(error) = translator_error.as_ref() {
@@ -185,6 +185,10 @@ fn flatten_client_result(result: Result<Result<(), Error>, JoinError>) -> Result
     result.map_err(Error::from).and_then(|inner| inner)
 }
 
+fn translator_run_error(error: eyre::Report) -> Error {
+    Error::TranslatorError(format!("{error:#}"))
+}
+
 pub async fn build_consensus_client(
     args: &CliArgs,
     config: AppConfig,
@@ -198,6 +202,11 @@ pub async fn build_consensus_client(
     if config.batch_size == 0 {
         return Err(Error::CannotStartConsensusClient(
             "Batch size must be greater than zero".to_string(),
+        ));
+    }
+    if config.execution_payload_batching.unwrap_or(false) && config.batch_size > 1_000 {
+        return Err(Error::CannotStartConsensusClient(
+            "Engine payload batching supports at most 1000 blocks".to_string(),
         ));
     }
     if config.block_checkpoint_interval == 0 {
@@ -214,9 +223,21 @@ pub async fn build_consensus_client(
         || config.execution_request_timeout_ms == Some(0)
         || config.native_request_timeout_ms == Some(0)
         || config.execution_max_response_bytes == Some(0)
+        || config.canonical_receipts_timeout_ms == Some(0)
+        || config.canonical_receipts_max_response_bytes == Some(0)
     {
         return Err(Error::CannotStartConsensusClient(
-            "Execution timeouts and response-size limit must be greater than zero".to_string(),
+            "Execution and canonical receipt timeouts and response-size limits must be greater than zero"
+                .to_string(),
+        ));
+    }
+    let normalization_enabled = config.canonical_receipts_endpoint.is_some();
+    if normalization_enabled != config.canonical_receipts_reference_client_version.is_some()
+        || normalization_enabled != config.canonical_receipts_evidence_dir.is_some()
+    {
+        return Err(Error::CannotStartConsensusClient(
+            "Canonical receipt endpoint, exact reference client version, and evidence directory must be configured together"
+                .to_string(),
         ));
     }
     if config.evm_start_block > config.evm_stop_block.unwrap_or(u32::MAX) {
@@ -485,6 +506,26 @@ mod tests {
     };
     use telos_translator_rs::types::execution_metadata::TelosExecutionContext;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn translator_run_error_preserves_nested_context() {
+        let cause = eyre::eyre!("canonical receipt RPC returned HTTP status 502 Bad Gateway")
+            .wrap_err("canonical receipt recovery failed for native block 364914498")
+            .wrap_err("failed to prepare EVM events for native block 364914498");
+        let message = super::translator_run_error(cause).to_string();
+
+        assert!(message.starts_with("Translator error: failed to prepare EVM events"));
+        assert!(message.contains("canonical receipt recovery failed for native block 364914498"));
+        assert!(message.contains("canonical receipt RPC returned HTTP status 502 Bad Gateway"));
+    }
+
+    #[test]
+    fn translator_run_error_preserves_unwrapped_error() {
+        assert_eq!(
+            super::translator_run_error(eyre::eyre!("native lookup transport failed")).to_string(),
+            "Translator error: native lookup transport failed"
+        );
+    }
 
     fn branch(
         native_number: u32,

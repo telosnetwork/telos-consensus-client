@@ -1,6 +1,7 @@
 use eyre::{eyre, Context};
 use rocksdb::{DBWithThreadMode, SingleThreaded, WriteBatch, WriteOptions, DB};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
 use std::{fs, path::Path, sync::Arc};
 use telos_translator_rs::block::TelosEVMBlock;
@@ -253,6 +254,92 @@ impl Database {
             .map_err(Error::Database)
     }
 
+    /// Atomically persists one Engine-validated segment and prunes obsolete recovery branches.
+    ///
+    /// Payload retries are idempotent, so the caller can safely resubmit a segment if the process
+    /// exits after Engine validation but before this single durable metadata commit.
+    pub fn commit_execution_branch_segment(
+        &self,
+        segment: &[ExecutionBranchEntry],
+        irreversible_block: u32,
+        irreversible_hash: &str,
+        recovery_window: u32,
+    ) -> Result<usize, Error> {
+        if segment.is_empty() {
+            return Err(Error::Database(eyre!(
+                "refusing to commit an empty execution branch segment"
+            )));
+        }
+
+        let existing = self.get_execution_branch_entries()?;
+        let mut merged = existing
+            .iter()
+            .cloned()
+            .map(|entry| (entry.native_hash.clone(), entry))
+            .collect::<BTreeMap<_, _>>();
+        let mut inserted = Vec::new();
+
+        for entry in segment {
+            match merged.get(&entry.native_hash) {
+                Some(current) if current != entry => {
+                    return Err(Error::Database(eyre!(
+                        "native block {} maps to conflicting execution branches",
+                        entry.native_hash
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    merged.insert(entry.native_hash.clone(), entry.clone());
+                    inserted.push(entry);
+                }
+            }
+        }
+
+        if merged.values().any(|entry| {
+            entry.native_hash == irreversible_hash
+                && entry.native_block_number != irreversible_block
+        }) {
+            return Err(Error::Database(eyre!(
+                "irreversible native hash {irreversible_hash} has a conflicting block number"
+            )));
+        }
+
+        let mut batch = WriteBatch::default();
+        for entry in inserted {
+            if should_prune_execution_branch(
+                entry,
+                irreversible_block,
+                irreversible_hash,
+                recovery_window,
+            ) {
+                continue;
+            }
+            let value = serde_json::to_vec(entry)
+                .wrap_err("Failed to serialize execution branch entry")
+                .map_err(Error::Database)?;
+            batch.put(Self::execution_branch_key(&entry.native_hash), value);
+        }
+
+        let mut removed = 0;
+        for entry in existing {
+            if should_prune_execution_branch(
+                &entry,
+                irreversible_block,
+                irreversible_hash,
+                recovery_window,
+            ) {
+                batch.delete(Self::execution_branch_key(&entry.native_hash));
+                removed += 1;
+            }
+        }
+
+        self.db
+            .write_opt(batch, &Self::durable_write_options())
+            .wrap_err("Failed to commit execution branch segment")
+            .map_err(Error::Database)?;
+        Ok(removed)
+    }
+
     pub fn get_execution_branch_entries(&self) -> Result<Vec<ExecutionBranchEntry>, Error> {
         let mut iterator = self.db.raw_iterator();
         iterator.seek(Self::EXECUTION_BRANCH_PREFIX.as_bytes());
@@ -502,6 +589,88 @@ mod tests {
                 vec![recovered_head, recent, lib]
             );
         }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn segment_commit_persists_all_entries_and_prunes_once() {
+        let path = temporary_database_path("segment-commit");
+        let too_old = branch(89, "too-old", 1);
+        let recovered_head = branch(90, "recovered-head", 2);
+        let recent = branch(99, "recent", 3);
+        let lib = branch(100, "lib", 4);
+        let newer = branch(101, "newer", 5);
+        {
+            let database = Database::open(path.to_str().unwrap()).unwrap();
+            database.put_execution_branch_entry(&too_old).unwrap();
+            assert_eq!(
+                database
+                    .commit_execution_branch_segment(
+                        &[
+                            recovered_head.clone(),
+                            recent.clone(),
+                            lib.clone(),
+                            newer.clone()
+                        ],
+                        100,
+                        "lib",
+                        10,
+                    )
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                database.get_execution_branch_entries().unwrap(),
+                vec![recovered_head, recent, lib, newer]
+            );
+        }
+        {
+            let database = Database::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(database.get_execution_branch_entries().unwrap().len(), 4);
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn conflicting_segment_is_rejected_without_partial_writes() {
+        let path = temporary_database_path("segment-conflict");
+        let existing = branch(100, "same-native-hash", 1);
+        let valid = branch(101, "valid", 2);
+        let mut conflict = branch(100, "same-native-hash", 3);
+        conflict.evm_block_number += 1;
+        {
+            let database = Database::open(path.to_str().unwrap()).unwrap();
+            database.put_execution_branch_entry(&existing).unwrap();
+            assert!(database
+                .commit_execution_branch_segment(
+                    &[valid.clone(), conflict],
+                    100,
+                    "same-native-hash",
+                    10,
+                )
+                .is_err());
+            assert_eq!(
+                database.get_execution_branch_entries().unwrap(),
+                vec![existing]
+            );
+            assert_eq!(
+                database
+                    .get_execution_branch_entry(&valid.native_hash)
+                    .unwrap(),
+                None
+            );
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn empty_segment_commit_is_rejected() {
+        let path = temporary_database_path("empty-segment");
+        let database = Database::open(path.to_str().unwrap()).unwrap();
+        assert!(database
+            .commit_execution_branch_segment(&[], 100, "lib", 10)
+            .is_err());
+        drop(database);
         fs::remove_dir_all(path).unwrap();
     }
 }

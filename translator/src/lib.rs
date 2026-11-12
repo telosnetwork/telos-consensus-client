@@ -1,4 +1,5 @@
 pub mod block;
+pub mod canonical_receipts;
 pub mod injection;
 pub mod rlp;
 pub mod tasks;
