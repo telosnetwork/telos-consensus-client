@@ -1,14 +1,16 @@
 use crate::block::{ProcessingEVMBlock, TelosEVMBlock};
+use crate::canonical_receipts::CanonicalReceiptNormalizer;
 use crate::tasks::{evm_block_processor, final_processor, raw_deserializer, ship_reader};
 use crate::types::execution_metadata::ExecutionBranchEntry;
 use crate::types::translator_types::ChainId;
+use alloy_primitives::FixedBytes;
 use antelope::api::client::APIClient;
 use antelope::api::default_provider::DefaultProvider;
 use antelope::chain::checksum::Checksum256;
 use eyre::{eyre, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{str::FromStr, time::Duration};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -31,6 +33,18 @@ pub struct TranslatorConfig {
     pub execution_anchor_native_block_hash: String,
     /// Timeout for native HTTP requests and the SHIP websocket handshake, in milliseconds.
     pub native_request_timeout_ms: Option<u64>,
+    /// Migration-only Reth v1 JSON-RPC source for canonical historical receipt gas accounting.
+    #[serde(default)]
+    pub canonical_receipts_endpoint: Option<String>,
+    /// Exact client version required from the migration-only receipt source.
+    #[serde(default)]
+    pub canonical_receipts_reference_client_version: Option<String>,
+    /// Timeout for each canonical receipt request, in milliseconds.
+    #[serde(default)]
+    pub canonical_receipts_timeout_ms: Option<u64>,
+    /// Maximum accepted canonical receipt response size in bytes.
+    #[serde(default)]
+    pub canonical_receipts_max_response_bytes: Option<usize>,
     pub evm_deploy_block: Option<u32>,
     pub evm_start_block: u32,
     pub evm_stop_block: Option<u32>,
@@ -128,6 +142,48 @@ impl Translator {
         let expected_native_chain_id = self.config.expected_native_chain_id()?;
         let native_timeout =
             Duration::from_millis(self.config.native_request_timeout_ms.unwrap_or(10_000));
+        let canonical_receipt_normalizer = match self.config.canonical_receipts_endpoint.as_deref()
+        {
+            Some(endpoint) => {
+                let timeout = Duration::from_millis(
+                    self.config.canonical_receipts_timeout_ms.unwrap_or(30_000),
+                );
+                let expected_client_version = self
+                    .config
+                    .canonical_receipts_reference_client_version
+                    .clone()
+                    .ok_or_else(|| {
+                        eyre!(
+                            "canonical receipt reference client version is required when normalization is enabled"
+                        )
+                    })?;
+                let normalizer = CanonicalReceiptNormalizer::new(
+                    endpoint,
+                    expected_client_version,
+                    timeout.min(Duration::from_secs(5)),
+                    timeout,
+                    self.config
+                        .canonical_receipts_max_response_bytes
+                        .unwrap_or(16 * 1024 * 1024),
+                )?;
+                let anchor_number =
+                    self.config.evm_start_block.checked_sub(1).ok_or_else(|| {
+                        eyre!("canonical receipt normalization requires a parent block")
+                    })?;
+                let anchor_hash = FixedBytes::from_str(&self.config.prev_hash)
+                    .wrap_err("canonical receipt anchor hash is invalid")?;
+                normalizer
+                    .verify_chain(
+                        self.config.chain_id.0,
+                        u64::from(anchor_number),
+                        anchor_hash,
+                    )
+                    .await
+                    .wrap_err("canonical receipt reference identity verification failed")?;
+                Some(normalizer)
+            }
+            None => None,
+        };
         let provider_timeout_seconds = native_timeout.as_secs().max(1);
         let api_client = APIClient::<DefaultProvider>::default_provider(
             self.config.http_endpoint.clone(),
@@ -181,6 +237,7 @@ impl Translator {
             finalize_rx,
             output_tx,
             self.shutdown_tx.clone(),
+            canonical_receipt_normalizer,
         );
 
         let evm_block_processor = evm_block_processor(process_rx, finalize_tx);
@@ -251,6 +308,20 @@ fn validate_config(config: &TranslatorConfig) -> Result<()> {
     }
     if config.native_request_timeout_ms == Some(0) {
         return Err(eyre!("Native request timeout must be greater than zero"));
+    }
+    if config.canonical_receipts_timeout_ms == Some(0)
+        || config.canonical_receipts_max_response_bytes == Some(0)
+    {
+        return Err(eyre!(
+            "Canonical receipt timeout and response-size limit must be greater than zero"
+        ));
+    }
+    if config.canonical_receipts_endpoint.is_some()
+        != config.canonical_receipts_reference_client_version.is_some()
+    {
+        return Err(eyre!(
+            "Canonical receipt endpoint and exact reference client version must be configured together"
+        ));
     }
     if config.raw_message_channel_size == 0
         || config.block_message_channel_size == 0

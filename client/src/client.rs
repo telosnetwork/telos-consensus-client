@@ -3,6 +3,7 @@ use crate::config::{AppConfig, CliArgs};
 use crate::data::{self, execution_branch_entry, Database, ExecutionCheckpoint, Lib};
 use crate::execution_api_client::{ExecutionApiClient, ExecutionApiError, RpcRequest};
 use crate::json_rpc::JsonResponseBody;
+use crate::normalization_evidence::NormalizationEvidenceStore;
 use alloy_rpc_types::Block;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadStatus};
 use eyre::{Context, Result};
@@ -70,6 +71,7 @@ pub struct ConsensusClient {
     pub latest_finalized_executor_block: Option<Block>,
     //is_forked: bool,
     pub db: Database,
+    normalization_evidence: Option<NormalizationEvidenceStore>,
     shutdown_tx: mpsc::Sender<()>,
     shutdown_rx: mpsc::Receiver<()>,
 }
@@ -90,10 +92,19 @@ impl ConsensusClient {
         .wrap_err("Failed to create Execution API client")?;
         let expected_anchor_hash = B256::from_str(&config.execution_anchor_block_hash)
             .wrap_err("Configured execution anchor hash is not a 32-byte hex value")?;
-        execution_api
+        let capabilities = execution_api
             .exchange_capabilities()
             .await
             .wrap_err("Execution endpoint capability negotiation failed")?;
+        if config.execution_payload_batching.unwrap_or(false)
+            && !capabilities
+                .iter()
+                .any(|capability| capability == "engine_telosNewPayloadsV1")
+        {
+            eyre::bail!(
+                "execution_payload_batching requires engine_telosNewPayloadsV1, got {capabilities:?}"
+            );
+        }
         execution_api
             .verify_chain(
                 config.chain_id.0,
@@ -107,6 +118,12 @@ impl ConsensusClient {
             false => Database::open(&config.data_path)?,
             true => Database::init(&config.data_path)?,
         };
+        let normalization_evidence = config
+            .canonical_receipts_evidence_dir
+            .as_deref()
+            .map(|directory| NormalizationEvidenceStore::new(Path::new(directory)))
+            .transpose()
+            .wrap_err("Failed to initialize receipt normalization evidence store")?;
         let latest_executor_block = execution_api
             .get_latest_block(config.execution_anchor_block_number)
             .await
@@ -122,6 +139,7 @@ impl ConsensusClient {
             latest_executor_block,
             latest_finalized_executor_block,
             db,
+            normalization_evidence,
             shutdown_tx,
             shutdown_rx,
         })
@@ -370,32 +388,84 @@ impl ConsensusClient {
             }
         }
 
-        for block in batch {
+        let payload_statuses = if self.config.execution_payload_batching.unwrap_or(false) {
             let response = self
                 .execution_api
                 .rpc(RpcRequest {
-                    method: crate::execution_api_client::ExecutionApiMethod::NewPayloadV1,
-                    params: json!([block.execution_payload.clone(), block.extra_fields.clone()]),
+                    method: crate::execution_api_client::ExecutionApiMethod::TelosNewPayloadsV1,
+                    params: json!([batch
+                        .iter()
+                        .map(|block| json!([
+                            block.execution_payload.clone(),
+                            block.extra_fields.clone()
+                        ]))
+                        .collect::<Vec<_>>()]),
                 })
                 .await
                 .map_err(|error| Error::NewPayloadV1(error.to_string()))?;
-            let payload_status: PayloadStatus = serde_json::from_value(response.result)
+            let statuses: Vec<PayloadStatus> = serde_json::from_value(response.result)
                 .map_err(|error| Error::NewPayloadV1(error.to_string()))?;
-            validate_payload_status(block.block_num, block.block_hash, &payload_status)?;
-            self.db
-                .put_execution_branch_entry(&execution_branch_entry(block)?)?;
-            self.db.prune_execution_branches(
-                block.lib_num,
-                &block.lib_hash,
-                self.config.latest_blocks_in_db_num,
-            )?;
+            if statuses.len() != batch.len() {
+                return Err(Error::NewPayloadV1(format!(
+                    "engine_telosNewPayloadsV1 returned {} statuses for {} payloads",
+                    statuses.len(),
+                    batch.len()
+                )));
+            }
+            statuses
+        } else {
+            let mut statuses = Vec::with_capacity(batch.len());
+            for block in batch {
+                let response = self
+                    .execution_api
+                    .rpc(RpcRequest {
+                        method: crate::execution_api_client::ExecutionApiMethod::NewPayloadV1,
+                        params: json!([
+                            block.execution_payload.clone(),
+                            block.extra_fields.clone()
+                        ]),
+                    })
+                    .await
+                    .map_err(|error| Error::NewPayloadV1(error.to_string()))?;
+                statuses.push(
+                    serde_json::from_value(response.result)
+                        .map_err(|error| Error::NewPayloadV1(error.to_string()))?,
+                );
+            }
+            statuses
+        };
+
+        let mut accepted_branches = Vec::with_capacity(batch.len());
+        for (block, payload_status) in batch.iter().zip(&payload_statuses) {
+            validate_payload_status(block.block_num, block.block_hash, payload_status)?;
+            accepted_branches.push(execution_branch_entry(block)?);
             debug!(
                 block_number = block.block_num,
                 block_hash = %block.block_hash,
                 native_hash = %block.ship_hash,
-                "engine_newPayloadV1 accepted payload and persisted branch entry"
+                batched = self.config.execution_payload_batching.unwrap_or(false),
+                "Engine API accepted payload"
             );
         }
+
+        if let Some(store) = self.normalization_evidence.as_ref() {
+            for block in batch {
+                if let Some(evidence) = block.receipt_normalization.as_ref() {
+                    store.persist(evidence).map_err(Error::Database)?;
+                }
+            }
+        }
+
+        let removed = self.db.commit_execution_branch_segment(
+            &accepted_branches,
+            last_block_sent.lib_num,
+            &last_block_sent.lib_hash,
+            self.config.latest_blocks_in_db_num,
+        )?;
+        debug!(
+            blocks = accepted_branches.len(),
+            removed, "persisted accepted execution branch segment"
+        );
 
         let finalized_hash_value = finalized_hash;
         let fork_choice_updated_result = self

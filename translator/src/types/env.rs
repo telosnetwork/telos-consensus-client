@@ -22,6 +22,10 @@ lazy_static! {
         execution_anchor_native_block_number: 72,
         execution_anchor_native_block_hash: ZERO_HASH_HEX.to_string(),
         native_request_timeout_ms: Some(10_000),
+        canonical_receipts_endpoint: None,
+        canonical_receipts_reference_client_version: None,
+        canonical_receipts_timeout_ms: None,
+        canonical_receipts_max_response_bytes: None,
 
         evm_deploy_block: None,
         evm_start_block: 37,
@@ -51,6 +55,10 @@ lazy_static! {
         execution_anchor_native_block_number: 180698895,
         execution_anchor_native_block_hash: ZERO_HASH_HEX.to_string(),
         native_request_timeout_ms: Some(10_000),
+        canonical_receipts_endpoint: None,
+        canonical_receipts_reference_client_version: None,
+        canonical_receipts_timeout_ms: None,
+        canonical_receipts_max_response_bytes: None,
 
         evm_deploy_block: None,
         evm_start_block: 180698860,
@@ -80,6 +88,10 @@ lazy_static! {
         execution_anchor_native_block_number: 114,
         execution_anchor_native_block_hash: ZERO_HASH_HEX.to_string(),
         native_request_timeout_ms: Some(10_000),
+        canonical_receipts_endpoint: None,
+        canonical_receipts_reference_client_version: None,
+        canonical_receipts_timeout_ms: None,
+        canonical_receipts_max_response_bytes: None,
         evm_deploy_block: Some(136393755),
         // TODO: Figure out this number
         evm_start_block: 58,
